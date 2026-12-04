@@ -14,6 +14,16 @@ class GearRatioCalibrator:
     OUTLIER_GRACE = 5  # samples before outlier rejection kicks in
     # Reject samples that would collapse spacing between adjacent gears.
     ORDER_TOLERANCE = 0.03
+    # A gearbox step is a physical ratio: adjacent gears differ by at least a
+    # few percent and never by more than ~3x. Anything outside this is a
+    # wheelspin / mid-shift sample, and one of those poisons every projection
+    # built on it (mismatch floor, anti-hunt guard, over-rev check) for as long
+    # as the profile lives. Learned the hard way: a car ended up with 2nd gear
+    # 16% *taller* than 1st and 3.3x away from 3rd, which made Comfort trade
+    # 2nd and 3rd every second at 46-56 km/h.
+    STEP_MIN = 1.03
+    STEP_MAX = 3.0
+    TRUSTED_COUNT = 20  # a neighbour with this much evidence is authoritative
 
     def __init__(self):
         self._ratios: dict[tuple, dict[int, float]] = {}
@@ -42,6 +52,58 @@ class GearRatioCalibrator:
             return False
         return True
 
+    def _step_ok(
+        self,
+        car_ratios: dict[int, float],
+        car_counts: dict[int, int],
+        gear: int,
+        ratio: float,
+    ) -> bool:
+        """Reject a sample whose gear step against a settled neighbour is absurd."""
+        for neighbour, inverted in ((gear - 1, True), (gear + 1, False)):
+            other = car_ratios.get(neighbour)
+            if other is None or other <= 0:
+                continue
+            if car_counts.get(neighbour, 0) < self.TRUSTED_COUNT:
+                # Early on both gears are still guesses; only the loose bound
+                # (order) applies so a fresh pair can still establish itself.
+                continue
+            step = other / ratio if inverted else ratio / other
+            if not (self.STEP_MIN <= step <= self.STEP_MAX):
+                return False
+        return True
+
+    @classmethod
+    def sanitize(
+        cls, ratios: dict[int, float], counts: dict[int, int] | None = None
+    ) -> dict[int, float]:
+        """Drop the gears whose spacing cannot belong to a real gearbox.
+
+        Repeatedly removes the least-evidenced offender until every adjacent
+        pair sits inside :data:`STEP_MIN`..:data:`STEP_MAX` scaled by how many
+        gears apart they are.
+        """
+        counts = counts or {}
+        keep = {
+            int(g): float(r)
+            for g, r in ratios.items()
+            if int(g) >= 1 and 15.0 <= float(r) <= 500.0
+        }
+        while True:
+            offender = None
+            gears = sorted(keep)
+            for lower, higher in zip(gears, gears[1:]):
+                span = higher - lower
+                step = keep[lower] / keep[higher]
+                if not (cls.STEP_MIN**span <= step <= cls.STEP_MAX**span):
+                    cl = counts.get(lower, 0)
+                    ch = counts.get(higher, 0)
+                    offender = lower if cl <= ch else higher
+                    break
+            if offender is None:
+                return keep
+            keep.pop(offender, None)
+
     def observe(self, td: Telemetry):
         ck = td.car_key
         if ck[0] <= 0 or td.gear < 1 or td.gear > 10:
@@ -64,6 +126,11 @@ class GearRatioCalibrator:
         gear = td.gear
 
         if gear not in car_ratios:
+            # Even the very first sample has to fit the gears we already trust:
+            # this is where a wheelspin launch used to write an impossible
+            # second gear that nothing later could correct.
+            if not self._step_ok(car_ratios, car_counts, gear, ratio):
+                return
             car_ratios[gear] = ratio
             car_counts[gear] = 1
             return
@@ -76,6 +143,8 @@ class GearRatioCalibrator:
             if abs(ratio - current) / current > self.OUTLIER_TOLERANCE:
                 return
         if not self._order_ok(car_ratios, gear, ratio, n):
+            return
+        if not self._step_ok(car_ratios, car_counts, gear, ratio):
             return
         # Running mean: true average early, stable low-pass once mature
         rate = max(self.LEARN_RATE, 1.0 / (n + 1))
@@ -114,6 +183,14 @@ class GearRatioCalibrator:
         ratios = data.get("ratios")
         counts = data.get("counts")
         if isinstance(ratios, dict):
-            self._ratios[car_key] = {int(k): float(v) for k, v in ratios.items()}
+            raw = {int(k): float(v) for k, v in ratios.items()}
+            raw_counts = {int(k): int(v) for k, v in (counts or {}).items()}
+            clean = self.sanitize(raw, raw_counts)
+            if len(clean) != len(raw):
+                dropped = sorted(set(raw) - set(clean))
+                print(f"[Profiles] dropping implausible gear ratios {dropped} for {car_key}")
+            self._ratios[car_key] = clean
         if isinstance(counts, dict):
-            self._counts[car_key] = {int(k): int(v) for k, v in counts.items()}
+            self._counts[car_key] = {
+                int(k): int(v) for k, v in counts.items() if int(k) in self._ratios.get(car_key, {})
+            }
