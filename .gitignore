@@ -70,3 +70,8 @@ node_modules
 .reasonix/
 
 docs/superpowers/
+# build artifacts
+dist/
+build/
+.pytest-tmp/
+virtual_tcu/web/dist/
