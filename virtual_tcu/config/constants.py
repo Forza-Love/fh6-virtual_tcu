@@ -41,16 +41,24 @@ DEFAULTS = {
     "race_up_idle": 70,
     "race_up_mid": 80,
     "race_up_wot": 94,
-    "race_power_thr": 68,
+    # Race asks for a gear, it does not negotiate one. 55% throttle is a
+    # normal corner-exit pedal position; at the old 68% gate a driver feathering
+    # out of a hairpin sat at 57% of redline in a tall gear with no downshift.
+    "race_power_thr": 55,
     "race_power_floor": 60,
-    "race_coast_rpm": 30,
+    # 30% left the engine off-cam after a lift. 35% keeps it loaded without
+    # stepping on the brake-downshift logic (which only fires above 35% too).
+    "race_coast_rpm": 35,
     "drift_up": 92,
     "drift_down": 65,
     "offroad_up_idle": 35,
     "offroad_up_mid": 72,
-    "offroad_up_wot": 90,
+    # 90 capped every rally car at exactly 90% of redline, short of the learned
+    # power curve. 91 keeps a little headroom without ever sitting above a real
+    # fuel cut (this user's car cuts at ~92% of its nominal ceiling).
+    "offroad_up_wot": 91,
     "offroad_down_rpm": 55,
-    "offroad_coast_rpm": 32,
+    "offroad_coast_rpm": 35,
     "brake_thr": 35,
     "kickdown_pedal": 78,
     "kickdown_rpm": 50,
@@ -73,6 +81,8 @@ DEFAULTS = {
     "feat_landing_recovery": True,
     "feat_transient_lock": True,
     "feat_drive_style": True,
+    # Opt-in 10 Hz decision trace written to tcu_debug.log next to the exe.
+    "feat_debug_log": False,
     "feat_fusion_logger": False,
     "log_output_format": "bin.gz",
     "hotkey_cycle_mode": "f9",
