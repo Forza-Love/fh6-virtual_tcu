@@ -59,7 +59,10 @@ class TCULogic:
         self._discord_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="TCU_Discord")
 
         try:
-            self._mode = Mode(config.get("current_mode", "COMFORT"))
+            # A stored mode that does not match the enum (older builds wrote
+            # "offroad") used to be dropped silently, so the app always came up
+            # in Comfort while the setting looked applied.
+            self._mode = Mode(str(config.get("current_mode", "COMFORT")).upper())
         except (ValueError, KeyError):
             self._mode = Mode.COMFORT
 
@@ -90,6 +93,14 @@ class TCULogic:
         self._brake_raw_history = deque(maxlen=10)
         self._throttle_raw_history = deque(maxlen=10)
         self._no_downshift_until = 0.0
+        # A gear picked to stop a tyre spinning is not an rpm decision, so the
+        # rpm rules must not immediately undo it (see _traction_hold_floor).
+        self._traction_hold_gear = 0
+        self._traction_hold_until = 0.0
+        self._pending_upshift_started = 0.0
+        self._debug_last_write = 0.0
+        self._debug_file = None
+        self._debug_epoch = time.time()
         self._no_predictive_until = 0.0
         self._landing_recovery_until = 0.0
         self._airtime_state = "GROUND"
@@ -251,9 +262,17 @@ class TCULogic:
             return
         if td.is_shifting or td.gear > 10:
             if now >= self._pending_upshift_until:
-                self._pending_upshift_until = now + 0.35
-                self._no_upshift_until = max(self._no_upshift_until, self._pending_upshift_until)
-            return
+                # A shift indicator that never clears must not lock the box for
+                # the rest of the lap: extend a bounded number of times, then
+                # fall through to the timeout so the cap can take over.
+                if now - self._pending_upshift_started < self.PENDING_MAX_EXTENSION_S:
+                    self._pending_upshift_until = now + 0.35
+                    self._no_upshift_until = max(
+                        self._no_upshift_until, self._pending_upshift_until
+                    )
+                    return
+            else:
+                return
         if 1 <= td.gear <= 10 and td.gear > self._pending_upshift_from:
             self._pending_upshift_from = None
             self._pending_upshift_until = 0.0
@@ -297,7 +316,17 @@ class TCULogic:
         if cap >= 10 or td.gear < cap:
             return
         set_at = self._upshift_cap_set_at.get(ck)
-        if set_at is None or (now - set_at) < self._upshift_retry_backoff_s(ck):
+        backoff = self._upshift_retry_backoff_s(ck)
+        # Sitting on the limiter in a gear whose successor is known to exist is
+        # never an acceptable steady state: a refusal there means the command
+        # was lost, not that the gearbox has no such gear. The cost of another
+        # probe is one keypress; the cost of not probing is a car that cannot
+        # accelerate at all. A genuine top gear (successor unknown) keeps the
+        # exponential backoff so it is not spammed.
+        next_known = (td.gear + 1) in self._calibrator.get_ratios(ck)
+        if next_known and td.rpm_pct >= self.LIMITER_RETRY_PCT and td.throttle >= 0.50:
+            backoff = self.LIMITER_RETRY_S
+        if set_at is None or (now - set_at) < backoff:
             return
         if td.rpm_pct < 0.78 or td.throttle < 0.35 or td.brake > 0.08:
             return
@@ -458,7 +487,7 @@ class TCULogic:
 
     def set_mode(self, mode_name: str):
         try:
-            new_mode = Mode(mode_name)
+            new_mode = Mode(str(mode_name).upper())
             with self._mode_lock:
                 if new_mode == Mode.MANUAL and self._mode != Mode.MANUAL:
                     self._last_auto_mode = self._mode
@@ -595,8 +624,54 @@ class TCULogic:
     def process(self, td: Telemetry, raw_packet: bytes | None = None):
         with self._data_lock:
             self._process_internal(td, raw_packet)
+            self._debug_tick(td)
             if self._config.get("feat_fusion_logger") or self._logger.is_recording:
                 self._fusion_logger.push(td, self.snapshot(td))
+
+    def _debug_tick(self, td: Telemetry) -> None:
+        """Opt-in 10 Hz trace of every input the shift rules actually see.
+
+        Diagnosing "it will not upshift" from the outside is guesswork; this
+        records the gear, RPM, throttle, state, target, and every lock that can
+        veto a shift, so one drive answers the question without a video.
+        Enabled by ``feat_debug_log``; written next to the executable.
+        """
+        if not self._config.get("feat_debug_log"):
+            return
+        now = time.time()
+        if now - self._debug_last_write < 0.2:
+            return
+        self._debug_last_write = now
+        try:
+            if self._debug_file is None:
+                from virtual_tcu.paths import user_data_dir
+
+                path = user_data_dir() / "tcu_debug.log"
+                if path.exists() and path.stat().st_size > 4_000_000:
+                    path.unlink()
+                self._debug_file = open(path, "a", encoding="utf-8", buffering=1)
+                stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+                self._debug_file.write(f"# start {stamp} mode={self.mode.value}\n")
+            ck = td.car_key
+            cap = self._upshift_cap_by_key.get(ck, 10)
+            try:
+                target = self._effective_upshift_pct(td, 0.03)
+            except Exception:
+                target = float("nan")
+            self._debug_file.write(
+                f"{now - self._debug_epoch:8.2f} g{td.gear:2d} "
+                f"rpm{td.rpm_pct:5.3f} thr{td.throttle:4.2f} "
+                f"{self._tcu_state}/{self._tcu_state_sub} "
+                f"tgt{target:5.3f} cap{cap:2d} "
+                f"pend{(-1 if self._pending_upshift_from is None else self._pending_upshift_from):2d} "
+                f"pu{max(0.0, self._pending_upshift_until - now):5.2f} "
+                f"nu{max(0.0, self._no_upshift_until - now):5.2f} "
+                f"nd{max(0.0, self._no_downshift_until - now):5.2f} "
+                f"th{self._traction_hold_gear:2d} "
+                f"slip{self._driven_wheel_slip(td):4.2f}\n"
+            )
+        except Exception:
+            self._debug_file = None
 
     def _process_internal(self, td: Telemetry, raw_packet: bytes | None):
         now = time.time()
@@ -838,8 +913,12 @@ class TCULogic:
             self._tcu_state_sub = "holding decisions"
             return
 
-        min_sensible_speed = self._min_sensible_speed_for_gear(td)
-        if td.gear >= 2 and td.speed_kmh < min_sensible_speed and td.rpm_pct < 0.40:
+        if (
+            td.gear >= 2
+            and td.rpm_pct < self._traction_hold_floor(td, 0.40)
+            and self._mismatch_evidence_valid(td)
+            and self._gear_too_tall(td, td.gear)
+        ):
             self._tcu_state = "GEAR MISMATCH"
             self._tcu_state_sub = f"too high for {td.speed_kmh:.0f} km/h"
             # Cap any long cooldown (e.g. from an upshift) so recovery is prompt,
@@ -903,10 +982,22 @@ class TCULogic:
         sub: str = "",
         *,
         downshift_lock_s: float = 1.0,
+        require_usable_gear: bool = True,
     ) -> bool:
         if td.gear >= 10:
             return False
         if self._cornering_locked:
+            return False
+        # Every voluntary upshift owes the same promise: the gear it selects
+        # must not be one the mismatch rule will call "too tall" a moment
+        # later. Without this, any car whose learned gearing makes the two
+        # floors disagree trades the same two gears forever (2->3 at 46 km/h
+        # on a profile whose 2nd/3rd ratios do not fit together).
+        # Traction upshifts opt out: they exist to stop a spinning wheel, and
+        # road speed says nothing about the landing RPM while it spins.
+        if require_usable_gear and not self._upshift_keeps_gear_usable(td):
+            self._tcu_state = "GEAR HOLD"
+            self._tcu_state_sub = f"next gear below {self.CRUISE_EFF_MIN_RPM_PCT:.0%}"
             return False
         now = time.time()
         if self._pending_upshift_from == td.gear and now < self._pending_upshift_until:
@@ -922,10 +1013,18 @@ class TCULogic:
             # immediately undo it.
             downshift_lock_s = max(downshift_lock_s, 1.2)
 
+        if state == "WHEELSPIN" or self._traction_blind(td):
+            # A spinning tyre also inflates RPM past the in-band shift point, so
+            # the "normal" upshift there is a traction upshift in disguise and
+            # needs the same protection from the rpm rules below.
+            self._traction_hold_gear = td.gear + 1
+            self._traction_hold_until = now + self.TRACTION_HOLD_S
+
         self._tcu_state = state
         self._tcu_state_sub = sub
         self._lock_until = now + (lock_ms / 1000.0)
         self._pending_upshift_from = td.gear
+        self._pending_upshift_started = now
         self._pending_upshift_until = now + Cfg.UPSHIFT_PENDING_TIMEOUT_S
         self._no_upshift_until = max(
             self._no_upshift_until, self._lock_until, self._pending_upshift_until
@@ -1245,11 +1344,15 @@ class TCULogic:
             return False
         if td.gear <= 2:
             return False
+        if self._traction_blind(td):
+            # RPM below the band while the tyre spins is not a tall gear.
+            return False
 
         peak_torque = self._power_curve.peak_torque_rpm(td.car_key)
         threshold = peak_torque - 0.10 if peak_torque is not None else 0.55
         if climbing:
             threshold += 0.08
+        threshold = self._traction_hold_floor(td, threshold)
 
         if td.rpm_pct >= threshold:
             return False
@@ -1293,6 +1396,13 @@ class TCULogic:
     # How far below the configured/reachable fallback the learned power curve
     # may move the WOT upshift point.
     MAX_CURVE_REDUCTION = 0.06
+    # A pending upshift that is never acknowledged may extend its deadline while
+    # the game reports a shift, but only this long in total.
+    PENDING_MAX_EXTENSION_S = 1.6
+    # At this fraction of the nominal ceiling the car is on its fuel cut, where
+    # upshift retries are cheap and must not wait out the exponential backoff.
+    LIMITER_RETRY_PCT = 0.90
+    LIMITER_RETRY_S = 0.5
     # A gear can be aero-limited without ever pinning RPM the way the plateau
     # detector requires: the Ford GT crawls up 4th at 0.6%/s while still
     # gaining 2.2 km/h/s, so it needs ~10 s to reach a target it never reaches
@@ -1665,16 +1775,101 @@ class TCULogic:
         new_speed = sum(recent[-5:]) / 5
         return (new_speed - old_speed) < -0.5
 
-    def _min_sensible_speed_for_gear(self, td: Telemetry) -> float:
-        ratios = self._calibrator.get_ratios(td.car_key)
-        if td.gear in ratios:
-            ratio_rpm_per_kmh = ratios[td.gear]
-            if ratio_rpm_per_kmh > 0:
-                target_rpm = td.engine_max_rpm * 0.25
-                return target_rpm / ratio_rpm_per_kmh
-        if td.gear <= 1:
+    # A gear this low in the rev range cannot hold the car: the TCU treats it
+    # as a bad gear selection and steps back down. Everything that *chooses* a
+    # gear must respect the same floor, otherwise two rules fight each other.
+    MISMATCH_RPM_PCT = 0.25
+    # Headroom a voluntary (fuel-saving) upshift must leave above that floor.
+    # Without it the cruise-efficiency rule pushed Comfort into a gear that the
+    # mismatch rule pulled out of ~0.4 s later, once per cruise-eff lock — a
+    # stable two-gear oscillation at a constant speed (low-tier cars cruise
+    # exactly in that band: gear 5->6 at 55 km/h on a 6-speed close-ratio box).
+    CRUISE_EFF_MIN_RPM_PCT = 0.28
+
+    def _min_sensible_speed_for(self, td: Telemetry, gear: int) -> float | None:
+        """Road speed at which *gear* sits at the mismatch floor.
+
+        ``None`` means the gearing for that gear is not learned yet: the
+        measured RPM is then the only evidence, and guessing a speed from a
+        linear formula invented bands the car never actually had (a 6-speed
+        with three learned ratios was declared "too tall" at 95 km/h in 6th,
+        which made the cruise/mismatch pair hunt all the way from 55 km/h).
+        """
+        if gear <= 1:
             return 0.0
-        return max(0.0, (td.gear - 2) * 20 + 15)
+        ratio_rpm_per_kmh = self._calibrator.get_ratios(td.car_key).get(gear)
+        if ratio_rpm_per_kmh and ratio_rpm_per_kmh > 0 and td.engine_max_rpm > 0:
+            return td.engine_max_rpm * self.MISMATCH_RPM_PCT / ratio_rpm_per_kmh
+        return None
+
+    def _gear_too_tall(self, td: Telemetry, gear: int) -> bool:
+        """Whether *gear* at the current road speed is below the usable band."""
+        min_speed = self._min_sensible_speed_for(td, gear)
+        if min_speed is None:
+            # Unlearned gearing: current RPM is ground truth only for the gear
+            # the car is actually in.
+            return gear == td.gear and td.rpm_pct < self.MISMATCH_RPM_PCT
+        return td.speed_kmh < min_speed
+
+    # Driven-wheel slip above this makes road speed worthless as a gearing
+    # reference: the engine turns faster than the road. Both the upshift veto
+    # and the mismatch rule must stay out of the way while it lasts, otherwise
+    # they contradict each other on every launch (1st at 7500 rpm / 25 km/h).
+    SLIP_BLIND_PCT = 0.8
+
+    def _upshift_keeps_gear_usable(self, td: Telemetry) -> bool:
+        """Project the *next* gear and reject upshifts that land below the floor.
+
+        The projection is taken from engine RPM scaled by the gear step, not
+        from road speed: under wheelspin the two disagree by 2x and only the
+        RPM-based number describes where the engine will actually land.
+        """
+        target = td.gear + 1
+        ratios = self._calibrator.get_ratios(td.car_key)
+        current_ratio = ratios.get(td.gear)
+        target_ratio = ratios.get(target)
+        if current_ratio and target_ratio and current_ratio > 0:
+            projected_pct = td.rpm_pct * target_ratio / current_ratio
+            return projected_pct >= self.CRUISE_EFF_MIN_RPM_PCT
+        projected = self._calibrator.project_rpm_after_shift(td, target)
+        if projected is not None and td.engine_max_rpm > 0:
+            return projected / td.engine_max_rpm >= self.CRUISE_EFF_MIN_RPM_PCT
+        return True
+
+    def _mismatch_evidence_valid(self, td: Telemetry) -> bool:
+        """Road speed is only evidence of gearing while the tyres are hooked up."""
+        return self._driven_wheel_slip(td) <= self.SLIP_BLIND_PCT
+
+    # A traction-save upshift lands well below the normal downshift floor by
+    # construction (that is the whole point: less torque at the tyre). Judging
+    # it with that same floor pulls the gear straight back, the lower gear
+    # spins the tyre again, and the box oscillates every ~1.5 s on loose
+    # ground. So for a few seconds after such an upshift the gear is only
+    # dropped when the engine is genuinely bogging, not merely below the band.
+    TRACTION_HOLD_S = 4.0
+    # Only a genuine bog is allowed to undo a traction upshift. 42% was too
+    # tight for a launch: 1st->2nd out of a spinning start can land at ~30% by
+    # construction (the gear exists precisely to shed torque), and dropping it
+    # there put the car back on the spinning tyre — the 1-2-1 report.
+    TRACTION_HOLD_RPM = 0.25
+
+    def _traction_hold_floor(self, td: Telemetry, floor: float) -> float:
+        if self._traction_hold_until <= time.time():
+            return floor
+        if td.gear != self._traction_hold_gear:
+            return floor
+        return min(floor, self.TRACTION_HOLD_RPM)
+
+    def _traction_blind(self, td: Telemetry) -> bool:
+        """True when the driven tyre is spinning faster than the road.
+
+        Engine RPM then says nothing about the gear: the wheel is not rolling
+        with the car, so "RPM is low, drop a gear" is a guess. On a loose
+        surface that guess is also self-fulfilling — the lower gear spins the
+        tyre again, the spin triggers the traction upshift, and the box trades
+        the same two gears for as long as the driver holds the throttle.
+        """
+        return self._driven_wheel_slip(td) > self.SLIP_BLIND_PCT
 
     @staticmethod
     def _turbo_target(td: Telemetry) -> float:
@@ -1874,7 +2069,7 @@ class TCULogic:
         sudden floor-it from a tall cruising gear, without waiting for a hill."""
         if td.gear <= 2 or td.brake >= 0.08 or td.speed_kmh <= 25.0:
             return False
-        if self._driven_wheel_slip(td) > 0.8:
+        if self._traction_blind(td):
             # More wheel torque cannot cure wheelspin. Hold the current gear
             # until grip returns instead of starting another hunt cycle.
             return False
@@ -1892,6 +2087,7 @@ class TCULogic:
             threshold = max(0.58, peak_torque - 0.05)
         else:
             threshold = target_floor
+        threshold = self._traction_hold_floor(td, threshold)
         if td.rpm_pct >= threshold:
             return False
 
@@ -2078,7 +2274,7 @@ class TCULogic:
             return
 
         if self._wheelspin_upshift_now(td) and td.speed_kmh > 15.0:
-            self._shift_up(td, 400, "WHEELSPIN", "traction save")
+            self._shift_up(td, 400, "WHEELSPIN", "traction save", require_usable_gear=False)
             return
 
         if self._should_engine_brake(td):
@@ -2185,7 +2381,10 @@ class TCULogic:
             and td.speed_kmh > 15.0
             and self._race_wheelspin_landing_allowed(td, power_floor)
         ):
-            self._shift_up(td, 400, "WHEELSPIN", "traction save", downshift_lock_s=0.5)
+            self._shift_up(
+                td, 400, "WHEELSPIN", "traction save", downshift_lock_s=0.5,
+                require_usable_gear=False,
+            )
             return
 
         if self._track_out_of_band_kickdown(td, now, climb_only=True):
@@ -2255,10 +2454,27 @@ class TCULogic:
             and td.speed_kmh > 15.0
             and not self._is_spinning_not_traction(td)
         ):
-            self._shift_up(td, 400, "WHEELSPIN", "lose grip")
+            self._shift_up(
+                td, 400, "WHEELSPIN", "lose grip", downshift_lock_s=1.5,
+                require_usable_gear=False,
+            )
             return
 
-        down_rpm = self._config.get("offroad_down_rpm", 55) / 100
+        down_rpm = self._traction_hold_floor(
+            td, self._config.get("offroad_down_rpm", 55) / 100
+        )
+        if (
+            thr >= 0.40
+            and td.rpm_pct < down_rpm
+            and td.gear > 1
+            and td.speed_kmh > 8.0
+            and self._traction_blind(td)
+        ):
+            # Spinning: the gear is not too tall, the tyre is. Dropping a gear
+            # adds torque the tyre cannot use and re-arms the traction upshift.
+            self._tcu_state = "OFFROAD"
+            self._tcu_state_sub = "spinning — hold gear"
+            return
         if thr >= 0.40 and td.rpm_pct < down_rpm and td.gear > 1 and td.speed_kmh > 8.0:
             if self._downshift_would_hunt(td, td.gear - 1):
                 self._tcu_state = "OFFROAD"

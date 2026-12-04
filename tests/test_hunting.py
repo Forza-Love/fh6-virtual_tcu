@@ -117,13 +117,17 @@ def test_offroad_torque_down_uses_offroad_upshift_threshold(make_logic, out, clo
     tcu = make_logic("OFFROAD", seed_ratios=False)
     tcu._calibrator.load(CAR_KEY, {"ratios": _RATIOS, "counts": {g: 80 for g in _RATIOS}})
 
-    # Gear 3 would land at 83.2%. That is inside Offroad's 8% guard band
-    # (90%-8%=82%), but outside a wrongly hard-coded Race band (94%-8%=86%).
+    # Put the landing halfway between the two modes' guard bands, so the check
+    # only passes when Offroad's own threshold is used: 3rd must be inside
+    # (offroad_up - 8%) but outside (race_up - 8%).
+    offroad_up = tcu._config.get("offroad_up_wot", 93) / 100
+    race_up = tcu._config.get("race_up_wot", 94) / 100
+    landing = (offroad_up + race_up) / 2 - 0.08
     td = make_telemetry(
         gear=4,
         current_rpm=int(0.40 * _MAX_RPM),
         engine_max_rpm=_MAX_RPM,
-        speed_ms=116.0 / 3.6,
+        speed_ms=(landing * _MAX_RPM / _RATIOS[3]) / 3.6,
         accel_raw=int(0.65 * 255),
         brake_raw=0,
         profile_tune_id=CAR_KEY[-1],
